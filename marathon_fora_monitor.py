@@ -29,6 +29,16 @@
   9. Шлёт уведомление в Telegram-канал, когда фора 1 проходит через
      ноль «минус → плюс» (например −1.5 → +1.5); включается секретами
      TG_TOKEN и TG_CHAT (на GitHub), журнал отправок — data/tg_log.txt
+ 10. Раз в день шлёт в тот же Telegram-канал сводку игр, где фора 1 прошла
+     через ноль «минус → плюс»: полные карточки этих игр за игровой день
+     (все проверки, 🔄 на строке перехода, ✅ итоговый счёт) — отправка
+     после 10:00 МСК (TG_DAILY_HOUR), когда все матчи дня завершились
+     и найдены их итоговые счёты
+ 11. Шлёт напоминание в Telegram за 30 минут (TG_FLIP_REMIND_BEFORE)
+     до начала матча, в котором фора 1 проходила через ноль «минус →
+     плюс»: карточка игры на момент отправки (все проверки, 🔄 на строке
+     перехода, без итогового счёта). Если к этому моменту фора вернулась
+     на минус — напоминание отменяется
 
 Режимы:
   python3 marathon_fora_monitor.py --once                  одна проверка
@@ -1263,6 +1273,18 @@ def fmt_changes(prev, ev):
 TG_ENV_TOKEN = "TG_TOKEN"
 TG_ENV_CHAT = "TG_CHAT"
 
+# Дневная сводка «фора минус -> плюс»: полные карточки игр за игровой день
+TG_DAILY_HOUR_DEFAULT = 10   # час (МСК), раньше которого сводка не шлётся
+TG_DAILY_SCORE_WAIT = timedelta(hours=12)  # сколько ждать итоговые счёты
+TG_DAILY_BACKLOG_DAYS = 1    # при первом включении дни старше этого не шлются
+TG_MSG_LIMIT = 4096          # лимит одного сообщения Telegram
+MARK_FLIP = "🔄  "            # переход форы через ноль (минус -> плюс)
+
+# Напоминание за N минут до начала матча, в котором фора 1 проходила
+# через ноль «минус -> плюс» (шлётся в тот же чат, сайт не нужен)
+TG_FLIP_REMIND_BEFORE_DEFAULT = 30   # минут до начала (TG_FLIP_REMIND_BEFORE)
+TG_FLIP_REMIND_KEEP_DAYS = 2         # сколько дней хранить записи в state.json
+
 
 def _fora_float(value):
     """'-3.5' -> -3.5; None, пустая строка или мусор -> None."""
@@ -1371,6 +1393,489 @@ def append_tg_log(path, line):
         print("[!] не удалось записать tg_log.txt: {}".format(err), file=sys.stderr)
 
 
+# ----------------------------------------------------------------------------
+# Telegram: дневная сводка «фора минус -> плюс» (полные карточки за день)
+# ----------------------------------------------------------------------------
+
+def _daily_hour():
+    """Час отправки дневной сводки (МСК): TG_DAILY_HOUR или 10 по умолчанию."""
+    raw = os.environ.get("TG_DAILY_HOUR", "").strip()
+    if not raw:
+        return TG_DAILY_HOUR_DEFAULT
+    try:
+        hour = int(raw)
+    except ValueError:
+        hour = -1
+    if 0 <= hour <= 23:
+        return hour
+    print("[!] TG_DAILY_HOUR={!r} не понят (нужно целое 0–23) — использую {}".format(
+        raw, TG_DAILY_HOUR_DEFAULT), file=sys.stderr)
+    return TG_DAILY_HOUR_DEFAULT
+
+
+def _daily_enabled():
+    """Включена ли дневная сводка: переменная TG_DAILY=0 её отключает."""
+    return os.environ.get("TG_DAILY", "").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _flip_crossings(block):
+    """Индексы проверок блока, где фора 1 прошла с МИНУСА на ПЛЮС.
+
+    Возвращает список индексов строк block["lines"]: линия i — переход,
+    если предыдущая известная фора 1 была отрицательной, а текущая
+    положительная (проверки без линии пропускаются, последняя известная
+    фора сохраняется). Обычные сдвиги (−3.5 → −2.5) и обратный переход
+    (+ → −) не считаются — так же, как в detect_minus_to_plus.
+    """
+    out = []
+    prev = None
+    for i, line in enumerate(block["lines"]):
+        v = _fora_float(line["f1"])
+        if v is None:
+            continue
+        if prev is not None and prev < 0 < v:
+            out.append(i)
+        prev = v
+    return out
+
+
+def _txt_block_lines_marked(lines, flips=()):
+    """Строки блока матча для сводки: как _txt_block_lines, но проверки,
+    где фора 1 прошла через ноль (минус -> плюс), помечены 🔄 (остальные
+    сдвиги форы — 🔴, как обычно)."""
+    flip_chks = {lines[i]["chk"] for i in flips} if flips else set()
+    out = []
+    for l in _compress_lines(lines):
+        if "ellipsis" in l:
+            out.append("    ··· " + l["ellipsis"] + " ···")
+        elif l["chk"] in flip_chks:
+            out.append("{}{}   {}".format(MARK_FLIP, _fmt_check_dt(l["chk"]),
+                                          _line_body(l)))
+        else:
+            out.append(_txt_line(l))
+    return out
+
+
+def build_daily_digest_messages(day, flip_blocks, results):
+    """Сообщения (HTML) дневной сводки за игровой день day.
+
+    flip_blocks — [(блок матча, индексы переходов), ...]; results — кэш
+    итоговых счётов results.json. Карточка оформлена как в архиве
+    data/изменения/ГГГГ-ММ-ДД.txt: шапка матча, все проверки от появления
+    в линии до начала (со схлопыванием серий), ✅ итоговый счёт; строка,
+    где фора 1 прошла через ноль, помечена 🔄. Возвращает список текстов:
+    длинные дни режутся на несколько сообщений (лимит Telegram 4096).
+    """
+    head = ("📊 <b>Фора минус → плюс · игровой день {} (МСК)</b>\n"
+            "Матчей с переходом: {} · 🔴 сдвиг форы · 🔄 переход через ноль · "
+            "✅ итоговый счёт").format(day.strftime("%d.%m.%Y"), len(flip_blocks))
+    cards = []
+    for i, (block, flips) in enumerate(flip_blocks, 1):
+        lines = list(_match_head_txt(i, block))
+        lines += _txt_block_lines_marked(block["lines"], flips)
+        lines += _final_lines(block, results)
+        cards.append(html.escape("\n".join(lines), quote=False))
+    return _pack_digest_messages(head, cards)
+
+
+def _pack_digest_messages(head, cards, limit=TG_MSG_LIMIT):
+    """Собирает заголовок и карточки в сообщения не длиннее limit символов.
+
+    Заголовок head открывает каждое сообщение; если сообщений несколько,
+    к нему добавляется «часть i/N». Карточка, которая не влезает в сообщение
+    целиком, режется по строкам.
+    """
+    budget = limit - len(head) - 24  # запас на « · часть 99/99» и склейку
+    # 1) нестандартно длинные карточки режем по строкам
+    bodies = []
+    for card in cards:
+        if len(card) <= budget:
+            bodies.append(card)
+            continue
+        chunk, size = [], 0
+        for ln in card.split("\n"):
+            if chunk and size + len(ln) + 1 > budget:
+                bodies.append("\n".join(chunk))
+                chunk, size = [], 0
+            chunk.append(ln)
+            size += len(ln) + 1
+        if chunk:
+            bodies.append("\n".join(chunk))
+    # 2) группируем карточки по сообщениям
+    groups, cur, size = [], [], 0
+    for body in bodies:
+        add = len(body) + (1 if cur else 0)
+        if cur and size + add > budget:
+            groups.append(cur)
+            cur, size = [], 0
+            add = len(body)
+        cur.append(body)
+        size += add
+    if cur:
+        groups.append(cur)
+    total = len(groups)
+    out = []
+    for i, g in enumerate(groups, 1):
+        title = head + (" · часть {}/{}".format(i, total) if total > 1 else "")
+        out.append("{}\n<pre>{}</pre>".format(title, "\n".join(g)))
+    return out
+
+
+def maybe_send_daily_digest(data_dir, csv_path, results_path, state,
+                            token, chat, now=None):
+    """Дневная сводка в Telegram: игры, где фора 1 прошла минус -> плюс.
+
+    За каждый игровой день (дата начала матчей по МСК) собирает сводку из
+    полных карточек таких игр (оформление — как в архиве изменений) и один
+    раз отправляет её в чат chat.
+
+    День готов к отправке, когда:
+      - все матчи дня завершились (последнее начало + GAME_OVER_AFTER);
+      - наступил час отправки — 10:00 МСК дня игры (TG_DAILY_HOUR);
+      - найдены итоговые счёты всех карточек (ждём не дольше
+        TG_DAILY_SCORE_WAIT после конца последнего матча, потом шлём
+        без отсутствующих счётов — строки ✅ просто не будет).
+    Отправленные дни фиксируются в state.json (ключ tg_daily_sent) и
+    повторно не отправляются; дни без переходов отмечаются после конца
+    календарного дня (до полуночи в дне ещё может появиться новый матч).
+    При первом включении дни старше вчерашнего отмечаются «пропущено» —
+    накопленная история одним махом не рассылается.
+
+    Возвращает число отправленных сообщений (0 — отправлять нечего);
+    меняет state, но не сохраняет его — это делает вызывающий.
+    """
+    if not token or not chat:
+        return 0
+    if not _daily_enabled():
+        return 0  # сводка выключена переменной TG_DAILY=0
+    now = now or datetime.now(MSK)
+    if now.tzinfo is not None:  # история хранит наивное московское время
+        now = now.replace(tzinfo=None)
+    tg_log_path = os.path.join(data_dir, "tg_log.txt")
+
+    blocks = _match_blocks(_load_history_matches(csv_path))
+    results = _load_results(results_path)
+
+    days = {}  # дата начала матчей -> {"blocks": [...], "last_start": dt}
+    for b in blocks:
+        if b["start"] is None:
+            continue
+        info = days.setdefault(b["start"].date(), {"blocks": [], "last_start": None})
+        info["blocks"].append(b)
+        if info["last_start"] is None or b["start"] > info["last_start"]:
+            info["last_start"] = b["start"]
+    if not days:
+        return 0
+
+    sent = state.setdefault("tg_daily_sent", {})
+    if not isinstance(sent, dict):
+        sent = {}
+        state["tg_daily_sent"] = sent
+    # подрезаем хвост: храним отметки только за последние 90 дней
+    if len(sent) > 90:
+        cutoff = (now - timedelta(days=90)).strftime("%Y-%m-%d")
+        for k in [k for k in list(sent) if k < cutoff]:
+            del sent[k]
+
+    hour = _daily_hour()
+    today = now.date()
+    sent_msgs = 0
+    for day in sorted(days):
+        key = day.strftime("%Y-%m-%d")
+        if key in sent:
+            continue
+        info = days[day]
+        last_start = info["last_start"]
+        ready_at = max(last_start + GAME_OVER_AFTER,
+                       datetime(day.year, day.month, day.day, hour))
+        day_end = datetime(day.year, day.month, day.day) + timedelta(days=1)
+
+        # анти-спам при первом включении сводки: старую историю не рассылаем
+        if day < today - timedelta(days=TG_DAILY_BACKLOG_DAYS):
+            sent[key] = "пропущено (старая история)"
+            continue
+
+        flip_blocks = []
+        for b in info["blocks"]:
+            cr = _flip_crossings(b)
+            if cr:
+                flip_blocks.append((b, cr))
+        if not flip_blocks:
+            # до конца календарного дня в нём может появиться новый матч
+            if now >= day_end:
+                sent[key] = "нет переходов"
+            continue
+        if now < ready_at:
+            continue  # матчи дня ещё идут или не настал час отправки
+
+        # ждём итоговые счёты карточек (ESPN), но не бесконечно
+        deadline = last_start + GAME_OVER_AFTER + TG_DAILY_SCORE_WAIT
+        waiting = [b for b, _ in flip_blocks
+                   if not ((results.get(b.get("mid")) or {}).get("score")
+                           or (results.get(b.get("mid")) or {}).get("tries", 0)
+                           >= SCORE_MAX_TRIES)]
+        if waiting and now < deadline:
+            continue  # счёты ещё ищутся — попробуем при следующей проверке
+
+        messages = build_daily_digest_messages(day, flip_blocks, results)
+        ts = now.strftime("%d.%m.%Y %H:%M:%S")
+        ok_all = True
+        for text in messages:
+            ok, err = send_telegram(token, chat, text)
+            if ok:
+                sent_msgs += 1
+            else:
+                ok_all = False
+                append_tg_log(tg_log_path, "{} | СВОДКА за {} | ОШИБКА: {}".format(
+                    ts, day.strftime("%d.%m.%Y"), err))
+                print("[!] Telegram (сводка за {}): {} — повторим при следующей "
+                      "проверке".format(day.strftime("%d.%m.%Y"), err),
+                      file=sys.stderr)
+                break  # день не отмечаем — при следующей проверке повтор
+        if ok_all:
+            sent[key] = now.strftime("%d.%m.%Y %H:%M")
+            append_tg_log(tg_log_path, "{} | СВОДКА за {} | {} с переходом | "
+                          "отправлено ({} сообщ.)".format(
+                              ts, day.strftime("%d.%m.%Y"),
+                              _matches_plural(len(flip_blocks)), len(messages)))
+    return sent_msgs
+
+
+# ----------------------------------------------------------------------------
+# Telegram: напоминание за N минут до начала матча (фора минус -> плюс)
+# ----------------------------------------------------------------------------
+
+def _flip_remind_before():
+    """За сколько минут до начала матча слать напоминание.
+
+    Переменная окружения TG_FLIP_REMIND_BEFORE (целые минуты, например 45);
+    по умолчанию — 30.
+    """
+    raw = os.environ.get("TG_FLIP_REMIND_BEFORE", "").strip()
+    if not raw:
+        return TG_FLIP_REMIND_BEFORE_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value > 0:
+        return value
+    print("[!] TG_FLIP_REMIND_BEFORE={!r} не понят (нужно целое число минут) "
+          "— использую {}".format(raw, TG_FLIP_REMIND_BEFORE_DEFAULT),
+          file=sys.stderr)
+    return TG_FLIP_REMIND_BEFORE_DEFAULT
+
+
+def _flip_remind_enabled():
+    """Включены ли напоминания: переменная TG_FLIP_REMIND=0 их отключает."""
+    return os.environ.get("TG_FLIP_REMIND", "").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _parse_remind_start(entry):
+    """Время начала матча из записи напоминания: '2026-11-07 03:00' -> datetime."""
+    try:
+        return datetime.strptime((entry.get("start") or "").strip(),
+                                 "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+
+def _mins_plural(n):
+    """'29 минут' / '31 минуту' / '2 минуты'."""
+    if n % 10 == 1 and n % 100 != 11:
+        return "{} минуту".format(n)
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return "{} минуты".format(n)
+    return "{} минут".format(n)
+
+
+def register_flip_reminder(reminders, ev, prev, now, ts):
+    """Запоминает игру с переходом форы «минус -> плюс» для напоминания.
+
+    Напоминание имеет смысл, только пока матч не начался и известно время
+    его начала. Существующая запись обновляется (время начала могло
+    сдвинуться, переход мог повториться), но уже отправленные (sent) и
+    отменённые (skip) записи повторно не пересылаются.
+    """
+    if not _flip_remind_enabled():
+        return
+    start = _normalize_start(ev.get("start"), now)
+    if start is None or now >= start:
+        return  # матч уже начался или время начала неизвестно
+    was = None
+    if isinstance(prev, (list, tuple)) and len(prev) >= 1 and prev[0]:
+        was = prev[0]
+    entry = reminders.get(ev["id"])
+    if entry is None:
+        entry = {}
+        reminders[ev["id"]] = entry
+    entry.update({
+        "match": ev["match"],
+        "start": start.strftime("%Y-%m-%d %H:%M"),
+        "added": ts,
+        "flip_ts": ts,
+        "fora_from": was or "—",
+        "fora_to": ev["f1"] or "—",
+    })
+
+
+def build_flip_reminder_messages(entry, block, flips, now):
+    """Сообщения (HTML) напоминания об игре с переходом форы минус -> плюс.
+
+    Шапка: сколько осталось до начала и как прошла фора; ниже — карточка
+    игры в оформлении дневной сводки (шапка матча, все проверки линии,
+    🔄 на строке перехода, 🔴 на остальных сдвигах), но без итогового
+    счёта — матч ещё не сыгран. Возвращает список текстов: длинная
+    карточка режется по лимиту Telegram (4096).
+    """
+    start = _parse_remind_start(entry)
+    if start is not None and now < start:
+        mins = max(0, int((start - now).total_seconds() // 60))
+        title = "🔔 <b>Фора минус → плюс · до начала игры {}</b>".format(
+            _mins_plural(mins))
+        when = "🕒 Начало {} МСК".format(_fmt_check_dt(start))
+    else:
+        title = "🔔 <b>Фора минус → плюс · матч уже начался</b>"
+        when = "🕒 Начало {} МСК · матч уже начался".format(
+            _fmt_check_dt(start) if start else "—")
+    head = "\n".join([
+        title,
+        "🏀 " + html.escape(entry.get("match") or "матч", quote=False),
+        "{} · фора 1: {} → {}".format(when, entry.get("fora_from", "—"),
+                                      entry.get("fora_to", "—")),
+        "🔴 сдвиг форы · 🔄 переход через ноль",
+    ])
+    if block is not None:
+        card_lines = list(_match_head_txt(1, block))
+        card_lines += _txt_block_lines_marked(block["lines"], flips)
+    else:  # история недоступна — короткая карточка из сохранённых данных
+        card_lines = [
+            _rule(),
+            _display_name(entry.get("match") or "матч"),
+            "   фора 1: {} → {} · переход {}".format(
+                entry.get("fora_from", "—"), entry.get("fora_to", "—"),
+                (entry.get("flip_ts") or "")[:16] or "—"),
+        ]
+    card = html.escape("\n".join(card_lines), quote=False)
+    return _pack_digest_messages(head, [card])
+
+
+def maybe_send_flip_reminders(data_dir, csv_path, state, state_path,
+                              token, chat, now=None):
+    """Напоминания в Telegram за N минут до начала матчей с переходом форы.
+
+    Каждая игра, где фора 1 прошла с минуса на плюс, заранее запоминается
+    в state.json (ключ flip_reminders, см. register_flip_reminder). Когда
+    до начала остаётся TG_FLIP_REMIND_BEFORE минут (по умолчанию 30),
+    в чат уходит карточка игры: все проверки линии до текущего момента,
+    🔄 — строка перехода, 🔴 — остальные сдвиги. Сайт для этого не нужен —
+    напоминание уходит по расписанию, даже если Marathonbet недоступен.
+
+    Правила:
+      - если к моменту отправки фора 1 вернулась на минус, напоминание
+        отменяется (в чат ничего не уходит, причина — в tg_log.txt);
+      - если матч начался раньше, чем удалось отправить (простой GitHub),
+        сообщение всё равно уходит с пометкой «матч уже начался»;
+        если матч уже завершился (start + GAME_OVER_AFTER) — пропускается:
+        его закроет дневная сводка;
+      - отправленные (sent) и отменённые (skip) записи не повторяются;
+        записи старше TG_FLIP_REMIND_KEEP_DAYS дней удаляются.
+
+    Возвращает число отправленных сообщений. Меняет state и сохраняет его
+    сам — сразу после каждой отправки или отметки (вызывающему можно
+    сохранять state дополнительно, это безопасно).
+    """
+    if not token or not chat or not _flip_remind_enabled():
+        return 0
+    reminders = state.get("flip_reminders")
+    if not isinstance(reminders, dict) or not reminders:
+        return 0
+    now = now or datetime.now(MSK)
+    if now.tzinfo is not None:  # история хранит наивное московское время
+        now = now.replace(tzinfo=None)
+    ts = now.strftime("%d.%m.%Y %H:%M:%S")
+    tg_log_path = os.path.join(data_dir, "tg_log.txt")
+    before = timedelta(minutes=_flip_remind_before())
+
+    # 1) чистим просроченные записи (матч был несколько дней назад)
+    for mid in list(reminders):
+        start = _parse_remind_start(reminders[mid])
+        if start is None or now > start + timedelta(days=TG_FLIP_REMIND_KEEP_DAYS):
+            del reminders[mid]
+
+    # 2) что уже пора отправить (окно «до игры N минут» открылось)
+    due = []
+    for mid, entry in reminders.items():
+        if entry.get("sent") or entry.get("skip"):
+            continue
+        start = _parse_remind_start(entry)
+        if start is not None and now >= start - before:
+            due.append((mid, entry, start))
+    if not due:
+        return 0
+
+    # карточки собираем из history.csv — последние известные проверки
+    blocks = {}
+    try:
+        blocks = {b["mid"]: b
+                  for b in _match_blocks(_load_history_matches(csv_path))}
+    except Exception as err:  # noqa: BLE001 - карточка не должна ломать отправку
+        print("[!] не удалось прочитать историю для напоминаний: {}".format(err),
+              file=sys.stderr)
+
+    sent_msgs = 0
+    for mid, entry, start in due:
+        # матч давно начался/завершился — напоминание уже неактуально
+        if now > start + GAME_OVER_AFTER:
+            entry["skip"] = "пропущено (матч уже завершился)"
+            append_tg_log(tg_log_path, "{} | НАПОМИНАНИЕ | {} | пропущено: "
+                          "матч начался {}".format(ts, entry.get("match"),
+                                                    entry.get("start")))
+            save_state(state_path, state)
+            continue
+        # фора успела вернуться на минус — напоминать больше не о чем
+        cur = state.get(mid)
+        cur_f1 = None
+        if isinstance(cur, (list, tuple)) and len(cur) >= 1:
+            cur_f1 = _fora_float(cur[0])
+        if cur_f1 is not None and cur_f1 < 0:
+            entry["skip"] = "отменено (фора вернулась на минус)"
+            append_tg_log(tg_log_path, "{} | НАПОМИНАНИЕ | {} | отменено: "
+                          "фора вернулась на минус ({})".format(
+                              ts, entry.get("match"), cur[0]))
+            save_state(state_path, state)
+            continue
+
+        block = blocks.get(mid)
+        flips = _flip_crossings(block) if block else []
+        messages = build_flip_reminder_messages(entry, block, flips, now)
+        ok_all = True
+        for text in messages:
+            ok, err = send_telegram(token, chat, text)
+            if ok:
+                sent_msgs += 1
+            else:
+                ok_all = False
+                append_tg_log(tg_log_path, "{} | НАПОМИНАНИЕ | {} | "
+                              "ОШИБКА: {}".format(ts, entry.get("match"), err))
+                print("[!] Telegram (напоминание, {}): {} — повторим при "
+                      "следующей проверке".format(entry.get("match"), err),
+                      file=sys.stderr)
+                break
+        if ok_all:
+            entry["sent"] = ts
+            append_tg_log(tg_log_path, "{} | НАПОМИНАНИЕ | {} | начало {} | "
+                          "фора 1: {} → {} | отправлено ({} сообщ.)".format(
+                              ts, entry.get("match"), entry.get("start"),
+                              entry.get("fora_from"), entry.get("fora_to"),
+                              len(messages)))
+            save_state(state_path, state)
+        # при ошибке отметки нет — повторим при следующей проверке
+    return sent_msgs
+
+
 def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
              quiet=False, force=False):
     """Одна проверка. Возвращает словарь со сводкой запуска.
@@ -1382,28 +1887,11 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
     state_path = os.path.join(data_dir, "state.json")
     csv_path = os.path.join(data_dir, "history.csv")
     log_path = os.path.join(data_dir, "log.txt")
+    results_path = os.path.join(data_dir, "results.json")
 
     now = datetime.now(MSK)
+    now_naive = now.replace(tzinfo=None)
     ts = now.strftime("%d.%m.%Y %H:%M:%S")
-
-    if not force and not should_check_now(state_path, now=now.replace(tzinfo=None)):
-        summary = ("Пропуск {} МСК: в этом получасовом интервале проверка уже "
-                   "была — расписание «раз в 30 минут» соблюдено.".format(ts))
-        if not quiet:
-            print(summary)
-        return {"ok": True, "skipped": True, "summary": summary}
-
-    try:
-        page_html = fetch_page(url, timeout=timeout, retries=retries)
-        events = parse_events(page_html)
-        if not events:
-            raise RuntimeError("на странице не найдено ни одного матча — "
-                               "возможно, сайт изменил разметку")
-    except Exception as err:  # noqa: BLE001
-        msg = "[!] {} — ОШИБКА: {}".format(ts, err)
-        append_log(log_path, msg)
-        print(msg, file=sys.stderr)
-        return {"ok": False, "error": str(err)}
 
     prev_state = load_state(state_path)  # id -> [f1, k1, f2, k2]
 
@@ -1411,10 +1899,42 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
     # включаются секретами TG_TOKEN и TG_CHAT (на GitHub), без них — как раньше
     tg_token = os.environ.get(TG_ENV_TOKEN, "").strip()
     tg_chat = os.environ.get(TG_ENV_CHAT, "").strip()
-    tg_flips = []
     tg_log_path = os.path.join(data_dir, "tg_log.txt")
+    tg_sent = 0
+
+    # Telegram: напоминание за N минут до начала матча, в котором фора 1
+    # проходила через ноль «минус -> плюс». Сайт для него не нужен, поэтому
+    # проверка стоит ДО шлюза получасовых слотов: караульный из monitor.yml
+    # будит скрипт каждые 2 минуты, и напоминание уходит вовремя (за ~30 мин
+    # до начала), а не в момент ближайшей проверки линии.
+
+    if tg_token and tg_chat and _flip_remind_enabled():
+        try:
+            tg_sent += maybe_send_flip_reminders(
+                data_dir, csv_path, prev_state, state_path,
+                token=tg_token, chat=tg_chat, now=now)
+        except Exception as err:  # noqa: BLE001 - напоминание не должно ломать проверку
+            print("[!] не удалось отправить напоминания: {}".format(err),
+                  file=sys.stderr)
+
+    if not force and not should_check_now(state_path, now=now_naive):
+        summary = ("Пропуск {} МСК: в этом получасовом интервале проверка уже "
+                   "была — расписание «раз в 30 минут» соблюдено.".format(ts))
+        if tg_sent:
+            summary += " В Telegram отправлено: {}.".format(tg_sent)
+        if not quiet:
+            print(summary)
+        return {"ok": True, "skipped": True, "summary": summary}
+
+    tg_flips = []
     pending = prev_state.get("tg_pending") \
         if isinstance(prev_state.get("tg_pending"), dict) else {}
+
+    # игры с переходом форы — кандидаты на напоминание за N минут до начала
+    reminders = prev_state.get("flip_reminders")
+    if not isinstance(reminders, dict):
+        reminders = {}
+        prev_state["flip_reminders"] = reminders
 
     # Одноразовый тест связи: при первом запуске с настроенным Telegram
     # шлём короткое подтверждение в канал; флаг tg_test_sent в state.json
@@ -1433,6 +1953,38 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
             append_tg_log(tg_log_path,
                           "{} | тест связи | ОШИБКА: {}".format(ts, _err))
             print("[!] Telegram (тест связи): {}".format(_err), file=sys.stderr)
+
+    # Telegram: дневная сводка «фора минус -> плюс» — полные карточки игр
+    # минувшего игрового дня в том же оформлении, что и архив
+    # data/изменения/ (все проверки, 🔴 сдвиги, 🔄 переход, ✅ счёт).
+    # Отправляется теми же секретами TG_TOKEN/TG_CHAT. Сводке не нужен сайт —
+    # она собирается из локальной истории, поэтому вызывается ДО загрузки
+    # страницы и уходит по расписанию даже когда Marathonbet недоступен.
+    if tg_token and tg_chat:
+        try:
+            digest_sent = maybe_send_daily_digest(
+                data_dir, csv_path, results_path, prev_state,
+                token=tg_token, chat=tg_chat, now=now)
+            if digest_sent:
+                tg_sent += digest_sent
+                # день зафиксирован как отправленный — сохраняем сразу:
+                # если проверка ниже упадёт, сводка не ушлётся повторно
+                save_state(state_path, prev_state)
+        except Exception as err:  # noqa: BLE001 - сводка не должна ломать проверку
+            print("[!] не удалось отправить дневную сводку: {}".format(err),
+                  file=sys.stderr)
+
+    try:
+        page_html = fetch_page(url, timeout=timeout, retries=retries)
+        events = parse_events(page_html)
+        if not events:
+            raise RuntimeError("на странице не найдено ни одного матча — "
+                               "возможно, сайт изменил разметку")
+    except Exception as err:  # noqa: BLE001
+        msg = "[!] {} — ОШИБКА: {}".format(ts, err)
+        append_log(log_path, msg)
+        print(msg, file=sys.stderr)
+        return {"ok": False, "error": str(err)}
 
     stats = {"total": len(events), "new": 0, "changed": 0, "same": 0, "noline": 0}
 
@@ -1468,6 +2020,9 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
                 "prev": list(prev) if isinstance(prev, (list, tuple)) else [],
                 "cur": [ev["f1"], ev["k1"], ev["f2"], ev["k2"]],
             })
+            # запоминаем игру: за N минут до её начала придёт напоминание 🔔
+            if tg_token and tg_chat:
+                register_flip_reminder(reminders, ev, prev, now_naive, ts)
         live_tag = " [LIVE]" if ev["live"] else ""
         log_lines.append("{}{} | {}: {}".format(ev["start"], live_tag, ev["match"], detail))
 
@@ -1481,7 +2036,6 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
         prev_state[ev["id"]] = list(cur) + [ts]
 
     # Telegram: повтор неудачных отправок + новое сообщение о переходах
-    tg_sent = 0
     if tg_flips or pending:
         if pending:
             for stamp in sorted(list(pending)):
@@ -1518,6 +2072,19 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
         else:
             prev_state.pop("tg_pending", None)
 
+    # Telegram: напоминания 🔔 — второй проход. Переходы, найденные только что
+    # (окно «до игры N минут» уже открыто), уходят сразу, не дожидаясь
+    # следующего пробуждения караульного; заодно повторяются неудачные
+    # отправки первого прохода.
+    if tg_token and tg_chat and _flip_remind_enabled():
+        try:
+            tg_sent += maybe_send_flip_reminders(
+                data_dir, csv_path, prev_state, state_path,
+                token=tg_token, chat=tg_chat, now=now)
+        except Exception as err:  # noqa: BLE001 - напоминание не должно ломать проверку
+            print("[!] не удалось отправить напоминания: {}".format(err),
+                  file=sys.stderr)
+
     # журнал log.txt: пересборка из history.csv со схлопыванием серий
     # «без изменений»; если пересборка не удалась — пишем сырой лог как раньше
     try:
@@ -1527,6 +2094,10 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
               file=sys.stderr)
         append_log(log_path, "\n".join(log_lines))
     # метка точного расписания: в этом получасовом слоте проверка выполнена
+    if reminders:
+        prev_state["flip_reminders"] = reminders
+    else:
+        prev_state.pop("flip_reminders", None)
     prev_state["last_check"] = now.strftime("%Y-%m-%d %H:%M:%S")
     save_state(state_path, prev_state)
 
@@ -1538,7 +2109,6 @@ def run_once(data_dir, url, timeout=DEFAULT_TIMEOUT, retries=DEFAULT_RETRIES,
         print("[!] не удалось построить отчёты: {}".format(err), file=sys.stderr)
 
     # итоговые счёты завершившихся матчей (кэш data/results.json)
-    results_path = os.path.join(data_dir, "results.json")
     try:
         found_scores = fetch_final_scores(csv_path, results_path)
         if found_scores:
