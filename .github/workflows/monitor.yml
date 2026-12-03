@@ -35,6 +35,47 @@ jobs:
       - name: Скачать репозиторий
         uses: actions/checkout@v4
 
+      - name: Снять с поста остальных караульных
+        # Если два караульных работают одновременно, они коммитят врозь:
+        # git pull --rebase конфликтует, и маркеры конфликта попадали в
+        # закоммиченный data/history.csv (29.11–03.12.2026, до 86 блоков).
+        # Теперь каждый караульный при старте отменяет остальные запуски
+        # этого workflow — на посту всегда один.
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          api = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          me = os.environ["GITHUB_RUN_ID"]
+          hdr = {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                 "Accept": "application/vnd.github+json"}
+          def gh(url):
+              return json.load(urllib.request.urlopen(
+                  urllib.request.Request(url, headers=hdr)))
+          victims = []
+          for st in ("in_progress", "queued"):
+              try:
+                  runs = gh("{}/repos/{}/actions/workflows/monitor.yml"
+                            "/runs?status={}&per_page=50".format(api, repo, st))
+                  victims += [r for r in runs.get("workflow_runs", [])
+                              if str(r["id"]) != me]
+              except Exception as e:  # noqa: BLE001
+                  print("список {} не получился: {}".format(st, e))
+          for r in victims:
+              req = urllib.request.Request(
+                  "{}/repos/{}/actions/runs/{}/cancel".format(
+                      api, repo, r["id"]),
+                  method="POST", headers=hdr)
+              try:
+                  urllib.request.urlopen(req)
+                  print("снят с поста запуск {} ({})".format(
+                      r["id"], r["status"]))
+              except Exception as e:  # noqa: BLE001
+                  print("запуск {} не снялся: {}".format(r["id"], e))
+          PY
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Передать смену следующему караульному
         run: |
           for i in 1 2 3; do
@@ -105,8 +146,22 @@ jobs:
               SLEEP=600
               MSG="ошибка проверки $(TZ=Europe/Moscow date +'%d.%m.%Y %H:%M') мск — сайт недоступен"
             fi
-            # страховка: вырезаем случайные маркеры git-конфликта из log.txt
-            sed -i '/^<<<<<<</d; /^>>>>>>>/d; /^=======$/d' data/log.txt 2>/dev/null || true
+            # страховка: вырезаем маркеры git-конфликта из текстовых файлов
+            # данных (29.11–03.12.2026 они накопились в history.csv — до 86
+            # блоков). «=======» без $ на конце — на случай CRLF-файлов
+            for f in data/log.txt data/history.csv data/tg_log.txt; do
+              [ -f "$f" ] || continue
+              sed -i '/^<<<<<<</d; /^>>>>>>>/d; /^=======/d' "$f" || true
+            done
+            # state.json / results.json: убрать маркеры и проверить, что
+            # json цел; если битый — вернуть версию с origin (состояние
+            # восстановится на ближайшей проверке)
+            for f in data/state.json data/results.json; do
+              [ -f "$f" ] || continue
+              sed -i '/^<<<<<<</d; /^>>>>>>>/d; /^=======/d' "$f" || true
+              python3 -c 'import json,sys; json.load(open(sys.argv[1]))' \
+                "$f" 2>/dev/null || git checkout origin/main -- "$f"
+            done
             git config user.name "fora-monitor-bot"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git pull --rebase --autostash origin main >/dev/null 2>&1 || true
