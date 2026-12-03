@@ -87,6 +87,14 @@ jobs:
           # (инцидент 11–12.11.2026, запуск #238).
           SLEEP=120
           NEXT_ERR_COMMIT=0
+          # Свежая копия ДО первой проверки: запуск, стартовавший из очереди
+          # («передача смены»), создаётся в момент начала предыдущего
+          # караульного — его снимок репозитория на 5 часов старее main.
+          # Без подтяжки первый python прочитал бы устаревший state.json и
+          # переоткрыл все матчи как «НОВЫЙ МАТЧ» (ложные строки в истории,
+          # повтор «теста связи» и дневной сводки в Telegram).
+          git pull --rebase origin main >/dev/null 2>&1 \
+            || git rebase --abort >/dev/null 2>&1 || true
           while [ "$(date +%s)" -lt "$END" ]; do
             if python3 marathon_fora_monitor.py --once --data-dir data; then
               LAST=ok

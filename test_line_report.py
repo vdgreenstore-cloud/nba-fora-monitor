@@ -651,6 +651,36 @@ def main():
             mfm.send_telegram = _orig_send
     finally:
         del os.environ["TG_FLIP_REMIND"]
+    # ---- Резервная копия state.json (защита от повреждения) ----
+    st_path = os.path.join(tmpdir, "state.json")
+    mfm.save_state(st_path, {"a": 1})
+    if mfm.load_state(st_path) != {"a": 1}:
+        fail("save/load state: обычный кругооборот сломан")
+    mfm.save_state(st_path, {"a": 2})
+    # прежняя валидная версия становится резервной копией .bak
+    if mfm.load_state(st_path + ".bak") != {"a": 1}:
+        fail("прежняя версия state.json не стала резервной копией")
+    # повреждённый state.json (маркеры git-конфликта) -> восстановление из .bak
+    with open(st_path, "w", encoding="utf-8") as f:
+        f.write('{"a": 3,\n<<<<<<< HEAD\n"x": 1\n=======\n"y": 2')
+    if mfm.load_state(st_path) != {"a": 1}:
+        fail("повреждённый state.json не восстановился из резервной копии")
+    # сохранение поверх повреждённого файла лечит его и не трогает .bak
+    mfm.save_state(st_path, {"a": 3})
+    if mfm.load_state(st_path) != {"a": 3}:
+        fail("state.json не вылечился после повреждения")
+    if mfm.load_state(st_path + ".bak") != {"a": 1}:
+        fail(".bak испорчен при сохранении поверх повреждённого файла")
+    # повреждённый файл без копии -> чистое состояние
+    p2 = os.path.join(tmpdir, "state2.json")
+    with open(p2, "w", encoding="utf-8") as f:
+        f.write("мусор вместо json")
+    if mfm.load_state(p2) != {}:
+        fail("повреждённый state без .bak должен давать пустое состояние")
+    # нет ни файла, ни копии -> пустое состояние
+    if mfm.load_state(os.path.join(tmpdir, "нет_такого.json")) != {}:
+        fail("без файлов state должен быть пустым")
+
     # склоне­ние минут в заголовке
     if mfm._mins_plural(29) != "29 минут" or mfm._mins_plural(31) != "31 минуту" \
             or mfm._mins_plural(2) != "2 минуты":

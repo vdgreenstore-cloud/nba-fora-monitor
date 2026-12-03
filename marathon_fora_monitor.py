@@ -266,12 +266,28 @@ def norm_price(value):
 # ----------------------------------------------------------------------------
 
 def load_state(path):
+    """Читает state.json; если файл повреждён (например, маркерами
+    git-конфликта), восстанавливает последнюю хорошую версию из
+    state.json.bak; если и её нет — начинает с чистого состояния."""
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
-            return {}
+        except Exception as err:  # noqa: BLE001 - любой мусор в JSON
+            bak = path + ".bak"
+            print("[!] state.json повреждён ({}): ".format(err), end="",
+                  file=sys.stderr)
+            if os.path.exists(bak):
+                try:
+                    with open(bak, encoding="utf-8") as f:
+                        data = json.load(f)
+                    print("восстановлено из резервной копии state.json.bak",
+                          file=sys.stderr)
+                    return data
+                except Exception:  # noqa: BLE001 - копия тоже плохая
+                    pass
+            print("резервной копии нет — начинаю с чистого состояния",
+                  file=sys.stderr)
     return {}
 
 
@@ -279,6 +295,15 @@ def save_state(path, state):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
+    # прежняя версия становится резервной копией (если она была валидной):
+    # так повреждённый state.json не затирает последнюю хорошую копию
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                json.load(f)  # валидна ли прежняя версия?
+            os.replace(path, path + ".bak")
+        except Exception:  # noqa: BLE001 - битая прежняя версия не копия
+            pass
     os.replace(tmp, path)
 
 
