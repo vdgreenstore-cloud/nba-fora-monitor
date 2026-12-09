@@ -4,7 +4,9 @@
 Мониторинг фор (гандикапов) на матчи NBA у букмекера Marathonbet.
 
 Что делает:
-  1. Скачивает страницу https://www.marathonbet.ru/su/betting/Basketball/NBA
+  1. Скачивает страницу https://old.marathonbet.ru/su/popular/Basketball/NBA+-+69367
+     (старое зеркало: с 07.12.2026 основной сайт www.marathonbet.ru перешёл
+     на новый дизайн без статической разметки купонов)
   2. По каждой игре извлекает главную фору и коэффициенты на неё
   3. Сравнивает с предыдущим запуском и построчно записывает по каждой игре,
      изменилась линия или нет. Изменением считается только сдвиг ФОРЫ;
@@ -68,7 +70,12 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-DEFAULT_URL = "https://www.marathonbet.ru/su/betting/Basketball/NBA"
+# Источник линии — старое зеркало Marathonbet: разметка «bg coupon-row»
+# там прежняя, и текущий парсер читает её без изменений. Основной сайт
+# www.marathonbet.ru с 07.12.2026 отдаёт новую вёрстку без статических
+# купонов (парсер находит 0 матчей), поэтому используем old.marathonbet.ru.
+DEFAULT_URL = ("https://old.marathonbet.ru/su/popular/Basketball/"
+               "NBA+-+69367?lid=15577646")
 DEFAULT_INTERVAL = 1800  # 30 минут
 DEFAULT_TIMEOUT = 40
 DEFAULT_RETRIES = 3
